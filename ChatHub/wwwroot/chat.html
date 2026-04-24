@@ -336,6 +336,16 @@
                 user === "System" ? "system" : "room");
         });
 
+        connection.on("LoadBroadcastHistory", (messages) => {
+            renderHistory("broadcastMessages", messages);
+        });
+
+        connection.on("LoadRoomHistory", (room, messages) => {
+            currentRoom = room;
+            document.getElementById("roomLabel").textContent = "#" + room;
+            renderHistory("roomMessages", messages);
+        });
+
         // ──────────────────────────────────────────
         // RECEIVE: Updated online users list
         // ──────────────────────────────────────────
@@ -379,6 +389,9 @@
             el.classList.add("active");
             document.getElementById("privateInput").placeholder =
                 `Private message to ${username}...`;
+            connection.invoke("GetPrivateHistory", myName, username)
+                .then(messages => renderHistory("privateMessages", messages))
+                .catch(console.error);
         }
 
         // ──────────────────────────────────────────
@@ -437,6 +450,12 @@
             div.innerHTML = `<span class="name">${user}</span>${text}`;
             box.appendChild(div);
             box.scrollTop = box.scrollHeight;
+        }
+
+        function renderHistory(boxId, messages) {
+            const box = document.getElementById(boxId);
+            box.innerHTML = "";
+            messages.forEach(message => addMsg(boxId, message.user, message.message, message.type));
         }
 
         // Enter key support

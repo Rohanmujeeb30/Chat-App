@@ -1,112 +1,193 @@
-﻿using Microsoft.AspNetCore.SignalR;
+using ChatHub.Data;
+using ChatHub.Models;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
 
-namespace ChatHub.Hubs
+namespace ChatHub.Hubs;
+
+public static class UserTracker
 {
-    // ✅ Store online users: Username → ConnectionId
-    public static class UserTracker
+    public static Dictionary<string, string> OnlineUsers { get; } = new();
+}
+
+public class AppChatHub(ChatDbContext dbContext) : Hub
+{
+    private const int HistoryLimit = 100;
+
+    public async Task RegisterUser(string username)
     {
-        public static Dictionary<string, string> OnlineUsers = new();
+        UserTracker.OnlineUsers[username] = Context.ConnectionId;
+
+        await Clients.All.SendAsync("UpdateUserList", UserTracker.OnlineUsers.Keys.ToList());
+        await Clients.Caller.SendAsync("ReceiveMessage", "System", $"Welcome {username}! You are connected.");
+        await Clients.Caller.SendAsync("LoadBroadcastHistory", await GetBroadcastHistory());
     }
 
-    public class AppChatHub : Hub
+    public async Task SendPrivateMessage(string fromUsername, string toUsername, string message)
     {
-        // ──────────────────────────────────────────
-        // 1. User registers their name when they connect
-        //    This links "Ali" → "abc123" on the server
-        // ──────────────────────────────────────────
-        public async Task RegisterUser(string username)
+        var chatMessage = new ChatMessage
         {
-            // Save: Ali's ConnectionId is Context.ConnectionId
-            UserTracker.OnlineUsers[username] = Context.ConnectionId;
+            MessageType = "private",
+            FromUser = fromUsername,
+            ToUser = toUsername,
+            Content = message,
+            SentAtUtc = DateTime.UtcNow
+        };
 
-            // Tell everyone the updated online list
+        dbContext.ChatMessages.Add(chatMessage);
+        await dbContext.SaveChangesAsync();
+
+        if (UserTracker.OnlineUsers.TryGetValue(toUsername, out string? toConnectionId))
+        {
+            await Clients.Client(toConnectionId)
+                .SendAsync("ReceivePrivateMessage", fromUsername, message);
+        }
+
+        await Clients.Caller
+            .SendAsync("ReceivePrivateMessage", $"You -> {toUsername}", message);
+    }
+
+    public async Task JoinRoom(string username, string roomName)
+    {
+        await Groups.AddToGroupAsync(Context.ConnectionId, roomName);
+
+        var joinMessage = new ChatMessage
+        {
+            MessageType = "room",
+            FromUser = "System",
+            RoomName = roomName,
+            Content = $"{username} joined the room.",
+            SentAtUtc = DateTime.UtcNow
+        };
+
+        dbContext.ChatMessages.Add(joinMessage);
+        await dbContext.SaveChangesAsync();
+
+        await Clients.Caller.SendAsync("LoadRoomHistory", roomName, await GetRoomHistory(roomName));
+        await Clients.OthersInGroup(roomName)
+            .SendAsync("ReceiveRoomMessage", roomName, "System", $"{username} joined the room.");
+    }
+
+    public async Task LeaveRoom(string username, string roomName)
+    {
+        await Groups.RemoveFromGroupAsync(Context.ConnectionId, roomName);
+
+        var leaveMessage = new ChatMessage
+        {
+            MessageType = "room",
+            FromUser = "System",
+            RoomName = roomName,
+            Content = $"{username} left the room.",
+            SentAtUtc = DateTime.UtcNow
+        };
+
+        dbContext.ChatMessages.Add(leaveMessage);
+        await dbContext.SaveChangesAsync();
+
+        await Clients.Group(roomName)
+            .SendAsync("ReceiveRoomMessage", roomName, "System", $"{username} left the room.");
+    }
+
+    public async Task SendRoomMessage(string username, string roomName, string message)
+    {
+        var chatMessage = new ChatMessage
+        {
+            MessageType = "room",
+            FromUser = username,
+            RoomName = roomName,
+            Content = message,
+            SentAtUtc = DateTime.UtcNow
+        };
+
+        dbContext.ChatMessages.Add(chatMessage);
+        await dbContext.SaveChangesAsync();
+
+        await Clients.Group(roomName)
+            .SendAsync("ReceiveRoomMessage", roomName, username, message);
+    }
+
+    public async Task SendMessage(string username, string message)
+    {
+        var chatMessage = new ChatMessage
+        {
+            MessageType = "broadcast",
+            FromUser = username,
+            Content = message,
+            SentAtUtc = DateTime.UtcNow
+        };
+
+        dbContext.ChatMessages.Add(chatMessage);
+        await dbContext.SaveChangesAsync();
+
+        await Clients.All.SendAsync("ReceiveMessage", username, message);
+    }
+
+    public async Task<List<ChatMessageDto>> GetBroadcastHistory()
+    {
+        return await dbContext.ChatMessages
+            .Where(message => message.MessageType == "broadcast")
+            .OrderByDescending(message => message.SentAtUtc)
+            .Take(HistoryLimit)
+            .OrderBy(message => message.SentAtUtc)
+            .Select(message => new ChatMessageDto
+            {
+                User = message.FromUser,
+                Message = message.Content,
+                Type = message.FromUser == "System" ? "system" : string.Empty,
+                SentAtUtc = message.SentAtUtc
+            })
+            .ToListAsync();
+    }
+
+    public async Task<List<ChatMessageDto>> GetPrivateHistory(string username, string otherUsername)
+    {
+        return await dbContext.ChatMessages
+            .Where(message => message.MessageType == "private"
+                && ((message.FromUser == username && message.ToUser == otherUsername)
+                    || (message.FromUser == otherUsername && message.ToUser == username)))
+            .OrderByDescending(message => message.SentAtUtc)
+            .Take(HistoryLimit)
+            .OrderBy(message => message.SentAtUtc)
+            .Select(message => new ChatMessageDto
+            {
+                User = message.FromUser == username ? $"You -> {otherUsername}" : message.FromUser,
+                Message = message.Content,
+                Type = "private",
+                SentAtUtc = message.SentAtUtc
+            })
+            .ToListAsync();
+    }
+
+    public async Task<List<ChatMessageDto>> GetRoomHistory(string roomName)
+    {
+        return await dbContext.ChatMessages
+            .Where(message => message.MessageType == "room" && message.RoomName == roomName)
+            .OrderByDescending(message => message.SentAtUtc)
+            .Take(HistoryLimit)
+            .OrderBy(message => message.SentAtUtc)
+            .Select(message => new ChatMessageDto
+            {
+                User = message.FromUser,
+                Message = message.Content,
+                Type = message.FromUser == "System" ? "system" : "room",
+                Room = message.RoomName,
+                SentAtUtc = message.SentAtUtc
+            })
+            .ToListAsync();
+    }
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        var user = UserTracker.OnlineUsers
+            .FirstOrDefault(onlineUser => onlineUser.Value == Context.ConnectionId);
+
+        if (user.Key is not null)
+        {
+            UserTracker.OnlineUsers.Remove(user.Key);
             await Clients.All.SendAsync("UpdateUserList", UserTracker.OnlineUsers.Keys.ToList());
-
-            // Welcome the new user
-            await Clients.Caller.SendAsync("ReceiveMessage", "System", $"Welcome {username}! You are connected.");
+            await Clients.All.SendAsync("ReceiveMessage", "System", $"{user.Key} went offline.");
         }
 
-        // ──────────────────────────────────────────
-        // 2. PRIVATE message (1-to-1 like WhatsApp)
-        //    toUsername = "Sara"
-        //    Server looks up Sara's ConnectionId → sends only to her
-        // ──────────────────────────────────────────
-        public async Task SendPrivateMessage(string fromUsername, string toUsername, string message)
-        {
-            // Find Sara's ConnectionId from our tracker
-            if (UserTracker.OnlineUsers.TryGetValue(toUsername, out string? toConnectionId))
-            {
-                // Send to Sara ONLY
-                await Clients.Client(toConnectionId)
-                    .SendAsync("ReceivePrivateMessage", fromUsername, message);
-
-                // Also send back to sender so they see their own message
-                await Clients.Caller
-                    .SendAsync("ReceivePrivateMessage", $"You → {toUsername}", message);
-            }
-            else
-            {
-                await Clients.Caller
-                    .SendAsync("ReceiveMessage", "System", $"{toUsername} is not online.");
-            }
-        }
-
-        // ──────────────────────────────────────────
-        // 3. JOIN a group / room (like a WhatsApp group)
-        //    roomName = "sports" or "family" etc.
-        // ──────────────────────────────────────────
-        public async Task JoinRoom(string username, string roomName)
-        {
-            await Groups.AddToGroupAsync(Context.ConnectionId, roomName);
-            await Clients.Group(roomName)
-                .SendAsync("ReceiveRoomMessage", roomName, "System", $"{username} joined the room.");
-        }
-
-        // ──────────────────────────────────────────
-        // 4. LEAVE a room
-        // ──────────────────────────────────────────
-        public async Task LeaveRoom(string username, string roomName)
-        {
-            await Groups.RemoveFromGroupAsync(Context.ConnectionId, roomName);
-            await Clients.Group(roomName)
-                .SendAsync("ReceiveRoomMessage", roomName, "System", $"{username} left the room.");
-        }
-
-        // ──────────────────────────────────────────
-        // 5. Send message to a GROUP / room
-        // ──────────────────────────────────────────
-        public async Task SendRoomMessage(string username, string roomName, string message)
-        {
-            await Clients.Group(roomName)
-                .SendAsync("ReceiveRoomMessage", roomName, username, message);
-        }
-
-        // ──────────────────────────────────────────
-        // 6. BROADCAST — send to everyone
-        // ──────────────────────────────────────────
-        public async Task SendMessage(string username, string message)
-        {
-            await Clients.All.SendAsync("ReceiveMessage", username, message);
-        }
-
-        // ──────────────────────────────────────────
-        // 7. Auto-fires when someone DISCONNECTS
-        //    Remove them from the online users list
-        // ──────────────────────────────────────────
-        public override async Task OnDisconnectedAsync(Exception? exception)
-        {
-            // Find which username owned this ConnectionId
-            var user = UserTracker.OnlineUsers
-                .FirstOrDefault(u => u.Value == Context.ConnectionId);
-
-            if (user.Key != null)
-            {
-                UserTracker.OnlineUsers.Remove(user.Key);
-                await Clients.All.SendAsync("UpdateUserList", UserTracker.OnlineUsers.Keys.ToList());
-                await Clients.All.SendAsync("ReceiveMessage", "System", $"{user.Key} went offline.");
-            }
-
-            await base.OnDisconnectedAsync(exception);
-        }
+        await base.OnDisconnectedAsync(exception);
     }
 }
